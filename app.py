@@ -11,10 +11,16 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from detector import analyse
+from tiers import DAILY_LIMITS, DailyUsage, tier_for_key
+
+# Usage counts persist in usage.json so a restart does not reset limits.
+USAGE = DailyUsage(Path(__file__).parent / "usage.json")
 
 FORM_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -31,6 +37,9 @@ li {{ margin-bottom: 0.5em; }}
 <h1>Fake Job Scam Detector</h1>
 <p>Paste a job posting and get a risk score for common scam red flags.
 Nothing leaves this computer.</p>
+<p>Free checks left today: <b>{remaining}</b> — <a href="/pricing">Pricing</a>:
+free for personal use, Pro and Business plans with API access for
+job boards and recruiters.</p>
 <form method="post" action="/">
   <label>Job title <input name="title" value="{title}"></label>
   <label>Employer name <input name="company" value="{company}"></label>
@@ -63,6 +72,51 @@ RESULT_HTML = """<hr>
 <ul>{advice}</ul>
 """
 
+PRICING_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Pricing — Fake Job Scam Detector</title>
+<style>
+body {{ font-family: sans-serif; max-width: 720px; margin: 2em auto; padding: 0 1em; }}
+table {{ border-collapse: collapse; width: 100%; }}
+th, td {{ border: 1px solid #ccc; padding: 0.5em; text-align: left; }}
+</style></head>
+<body>
+<h1>Pricing</h1>
+<p>The checker is free for personal use. Job boards, recruiters and
+anyone screening postings in bulk pay for the API.</p>
+<table>
+<tr><th>Plan</th><th>Price</th><th>What you get</th></tr>
+<tr><td><b>Free</b></td><td>$0</td><td>10 web checks a day, personal use</td></tr>
+<tr><td><b>Pro</b></td><td>$5/month</td><td>1,000 checks a day, JSON API access</td></tr>
+<tr><td><b>Business</b></td><td>$29/month</td><td>10,000 checks a day, JSON API, bulk checks</td></tr>
+</table>
+<h2>How a paid plan works</h2>
+<p>After payment you receive an API key. Send it as the
+<code>X-API-Key</code> header to <code>POST /api/check</code> with the
+posting as JSON, and you get the score, verdict, findings and advice
+back as JSON.</p>
+<p>Payments are taken by card or bank transfer (Paystack for Naira
+payments). To start a paid plan, email
+<a href="mailto:obic914@gmail.com">obic914@gmail.com</a> and a key
+will be issued after payment. The command-line tool stays free for
+personal use and never needs a key.</p>
+<p><a href="/">Back to the checker</a></p>
+</body></html>
+"""
+
+LIMIT_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Daily limit reached</title>
+<style>body {{ font-family: sans-serif; max-width: 720px; margin: 2em auto; padding: 0 1em; }}</style></head>
+<body>
+<h1>Daily free limit reached</h1>
+<p>You have used all {limit} free checks for today. The limit resets
+at midnight. For unlimited checks and API access, see
+<a href="/pricing">Pricing</a>.</p>
+<p><a href="/">Back to the checker</a></p>
+</body></html>
+"""
+
 
 def _render_result(report) -> str:
     findings = "".join(
@@ -83,25 +137,87 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # keep the console quiet
         pass
 
-    def _send(self, body: str) -> None:
+    def _send(self, body: str, status: int = 200,
+              content_type: str = "text/html; charset=utf-8") -> None:
         data = body.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_json(self, payload: dict, status: int = 200) -> None:
+        self._send(json.dumps(payload, indent=2), status=status,
+                   content_type="application/json")
+
+    def _form(self, result: str = "", **values) -> str:
+        defaults = {
+            "title": "", "company": "", "description": "", "contact": "",
+            "pay_max": "", "domain_age_days": "",
+            "ngn_sel": "selected", "usd_sel": "", "month_sel": "selected",
+            "week_sel": "", "day_sel": "", "year_sel": "",
+            "website_checked": "", "linkedin_checked": "",
+            "address_checked": "",
+        }
+        defaults.update(values)
+        return FORM_HTML.format(result=result, **defaults)
+
     def do_GET(self) -> None:  # noqa: N802 - http.server naming
-        self._send(FORM_HTML.format(
-            title="", company="", description="", contact="",
-            pay_max="", domain_age_days="",
-            ngn_sel="selected", usd_sel="", month_sel="selected",
-            week_sel="", day_sel="", year_sel="",
-            website_checked="", linkedin_checked="", address_checked="",
-            result="",
-        ))
+        if urllib.parse.urlparse(self.path).path == "/pricing":
+            self._send(PRICING_HTML)
+            return
+        remaining = USAGE.remaining(self.client_address[0], "free")
+        self._send(self._form(remaining=remaining))
+
+    def _api_check(self) -> None:
+        """POST /api/check — JSON API for Pro and Business keys."""
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            posting = json.loads(
+                self.rfile.read(length).decode("utf-8", "replace"))
+            if not isinstance(posting, dict):
+                raise ValueError("body must be a JSON object")
+        except (ValueError, UnicodeDecodeError):
+            self._send_json({"error": "request body must be a JSON object"},
+                            status=400)
+            return
+        tier = tier_for_key(self.headers.get("X-API-Key"))
+        if tier is None:
+            self._send_json(
+                {"error": "a valid Pro or Business API key is required "
+                          "(X-API-Key header). See /pricing."},
+                status=401)
+            return
+        key = self.headers.get("X-API-Key")
+        if not USAGE.allowed(key, tier):
+            self._send_json(
+                {"error": "daily limit reached",
+                 "tier": tier,
+                 "limit": DAILY_LIMITS[tier],
+                 "used": USAGE.used(key)},
+                status=429)
+            return
+        USAGE.record(key)
+        report = analyse(posting)
+        self._send_json({
+            "score": report.score,
+            "verdict": report.verdict,
+            "findings": [{"check": f.check, "points": f.points,
+                          "detail": f.detail} for f in report.findings],
+            "advice": report.advice,
+            "tier": tier,
+            "remaining": USAGE.remaining(key, tier),
+        })
 
     def do_POST(self) -> None:  # noqa: N802 - http.server naming
+        if urllib.parse.urlparse(self.path).path == "/api/check":
+            self._api_check()
+            return
+        client = self.client_address[0]
+        if not USAGE.allowed(client, "free"):
+            self._send(LIMIT_HTML.format(limit=DAILY_LIMITS["free"]))
+            return
+        USAGE.record(client)
         length = int(self.headers.get("Content-Length", 0))
         fields = urllib.parse.parse_qs(
             self.rfile.read(length).decode("utf-8", "replace"))
@@ -129,7 +245,9 @@ class Handler(BaseHTTPRequestHandler):
             "has_address": "has_address" in fields,
         }
         report = analyse(posting)
-        self._send(FORM_HTML.format(
+        self._send(self._form(
+            result=_render_result(report),
+            remaining=USAGE.remaining(client, "free"),
             title=html.escape(get("title")),
             company=html.escape(get("company")),
             description=html.escape(get("description")),
@@ -145,7 +263,6 @@ class Handler(BaseHTTPRequestHandler):
             website_checked="checked" if posting["has_website"] else "",
             linkedin_checked="checked" if posting["has_linkedin"] else "",
             address_checked="checked" if posting["has_address"] else "",
-            result=_render_result(report),
         ))
 
 
