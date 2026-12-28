@@ -70,6 +70,40 @@ python app.py
 # open http://127.0.0.1:8000
 ```
 
+## Pricing
+
+Free for personal use. Job boards, recruiters and anyone screening
+postings in bulk pay for the API.
+
+| Plan | Price | What you get |
+| --- | --- | --- |
+| Free | $0 | 10 web checks a day, personal use |
+| Pro | $5/month | 1,000 checks a day, JSON API access |
+| Business | $29/month | 10,000 checks a day, JSON API, bulk checks |
+
+**Using the API (Pro and Business):**
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/check \
+  -H "X-API-Key: YOUR_KEY" -H "Content-Type: application/json" \
+  -d '{"title": "Virtual Assistant", "description": "...", "contact": "hr@example.com"}'
+```
+
+The command-line tool stays free for personal use and never needs a key.
+
+**How paid access works:** after payment you receive an API key. The
+server reads keys from environment variables — no keys are stored in
+the code:
+
+```bash
+SCAMDETECTOR_PRO_KEYS="key1,key2" SCAMDETECTOR_BUSINESS_KEYS="key3" python app.py
+```
+
+Payments are taken by card or bank transfer (Paystack for Naira
+payments). To start a paid plan, email obic914@gmail.com and a key is
+issued after payment. There is no automatic checkout yet — keys are
+issued manually until payment automation is connected.
+
 ## Example
 
 ```bash
@@ -103,12 +137,14 @@ of real scam listings. No real company is named.
 ```
 fake-job-scam-detector/
 ├── detector.py            # scoring engine (all checks live here)
+├── tiers.py               # freemium tiers, API keys, daily limits
 ├── cli.py                 # command-line interface
-├── app.py                 # web UI (stdlib http.server)
+├── app.py                 # web UI + JSON API (stdlib http.server)
 ├── examples/
 │   └── example_posting.json
 └── tests/
-    └── test_detector.py
+    ├── test_detector.py
+    └── test_tiers.py
 ```
 
 ## Tests
@@ -129,6 +165,8 @@ python -m unittest discover -s tests -v
   exact figures. A genuine employer can pay above them — the flag means
   "check this", not "reject this".
 - Everything runs locally. Nothing you paste is sent anywhere.
+- Free web checks are limited to 10 a day per visitor; the limit is
+  counted in `usage.json` and resets at midnight. The CLI has no limit.
 
 ## License
 
